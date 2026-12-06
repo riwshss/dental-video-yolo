@@ -1,0 +1,20 @@
+# 病灶类别契约：本项目唯一类别表。所有数据导入都必须经过这里。
+# 顺序固定后不要改（改了会让已训练权重的类别 id 错位）。
+names:
+  0: caries
+  1: restoration
+  2: plaque
+  3: calculus
+
+# 各数据集原始类别 id → 本项目类别名；null = 丢弃
+sources:
+  alphadent:          # Zenodo 16582489, CC-BY-4.0
+    0: null           # Abrasion
+    1: restoration    # Filling
+    2: restoration    # Crown
+    3: caries         # Caries 1–6（Black 分类的部位类别，不是 ICDAS 分级）
+    4: caries
+    5: caries
+    6: caries
+    7: caries
+    8: caries
