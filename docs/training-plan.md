@@ -1,6 +1,6 @@
 # 儿童机会性口内视频 AI 龋病评估 — 工程与训练规划
 
-> 版本：**v0.4（2026-12-05）**：v0.3 按研究计划书重写；v0.4 加入用户对 5 个问题的回答（第 0 节），**第 0 节与计划书冲突时以第 0 节为准**
+> 版本：**v0.5（2026-12-21）**：v0.3 按研究计划书重写；v0.4（2026-12-05）加入用户对 5 个问题的回答（第 0 节），v0.5 定稿视频工程方案（§0.5–0.7）。**第 0 节与计划书冲突时以第 0 节为准**
 > 依据（冲突时以前者为准）：
 > 1. `Revised2.0 Research Proposal Hanbo Tao 20261119.docx`（**最高优先级**）
 > 2. `1111-protocol-RP-中文.docx`（方法细节、文献依据）
@@ -35,7 +35,7 @@
 | 模型 | 类别 | 训练顺序 |
 | :-- | :-- | :-- |
 | `teeth_det`（`yolo26s`，检测） | 恒牙 FDI 11–48 共 32 类（`configs/teeth.yaml` 预留乳牙 51–85，共 52 类） | IOP-Compass 掩码转框训练 → 自有青少年视频帧微调；`fliplr=0`、`flipud=0` |
-| `lesion_seg`（`yolo26s-seg`，实例分割） | `caries`、`plaque`、`calculus`、`restoration` | **阶段 A**：只用 AlphaDent 训 `caries`、`restoration` 两类；**阶段 B**：用自有视频帧（四类全标）微调成四类 |
+| `lesion_seg`（`yolo26s-seg`，实例分割） | 按 ID 0–3 依次为 `caries`、`restoration`、`plaque`、`calculus` | **阶段 A**：只用 AlphaDent 训 `caries`、`restoration` 两类；**阶段 B**：用自有视频帧（四类全标）微调成四类 |
 | `surface_cls`（EfficientNet-B0） | 牙面视角：咬合 / 唇颊 / 舌腭 | IOP-Compass 视角标签近似预训练 → 自有数据修正 |
 
 > **为什么病灶模型要分两阶段**：AlphaDent 没有标菌斑和牙结石。若一开始就混成四类训练，这些图里存在的菌斑、牙结石会被当成背景，模型学到的是“不要报菌斑/牙结石”。所以只在四类全标的自有数据上引入这两类。
@@ -46,7 +46,7 @@
 
 ---
 
-## 0.3 现在要做的事（按顺序）
+### 0.3 V1 数据准备与训练顺序
 
 1. ✅ 建环境：`uv sync`（Python 3.12.9、torch 2.11.0+cu128、ultralytics 8.4.227），缓存与权重都在 D 盘。
 2. ✅ AlphaDent 已下载（Zenodo 16582489，CC-BY-4.0，MD5 校验通过）并转换：`python src/prepare_alphadent.py`
@@ -55,13 +55,13 @@
    ✅ IOP-Compass v4 全量（47.25 GB，SHA-256 校验通过）已转换：`python src/prepare_iop_compass.py data/raw/iop_compass/IOP-Compass-v4.zip`
    → `data/processed/teeth_iop/`：993 名患者 4,965 张，train 3410 / val 1080 / test 475（按患者哈希固定分组）；左右颊侧镜像图已翻回直视。
    ✅ 冒烟测试：`yolo26n-seg` 1 个 epoch 跑通（训练+验证+存权重）。
-3. 训 `lesion_seg` 阶段 A（约 2–4 小时，`patience` 早停）；`teeth_det` 等 IOP-Compass：
+3. ✅ 已完成 `lesion_seg` 阶段 A 和 `teeth_det` 公开数据基线（见 §0.4）。以下保留早期 640 分辨率命令：
    ```bash
    yolo segment train model=yolo26s-seg.pt data=data/processed/lesions_alphadent/data.yaml         imgsz=640 epochs=100 patience=20 batch=0.70 workers=4 project=lesions name=stageA_s640
    yolo segment val model=runs/segment/lesions/stageA_s640/weights/best.pt split=test
    ```
    （`project` 写相对名即可，Ultralytics 会放进 `runs/segment/`。）
-4. 自有视频按 2 fps 抽关键帧，导入 CVAT，用第 3 步模型预标注 + SAM 2 辅助，人工修正：FDI 牙齿框，龋病/菌斑/牙结石/修复体多边形，牙面视角。
+4. 自有视频按 §0.6 均匀抽帧，导出 V1 预标注包并导入 CVAT，结合 SAM 2 辅助，人工补标与修正：FDI 牙齿框，龋病/菌斑/牙结石/修复体多边形，牙面视角。
 5. 微调（阶段 B），跑视频流水线，在留出的患者视频上评估。
 
 ### 0.4 实验记录
@@ -69,7 +69,6 @@
 | 实验 | 设置 | 测试集（27 名留出患者，108 张）Mask mAP50 | 备注 |
 | :-- | :-- | :-- | :-- |
 | stageA_s640（2026-12-05） | `yolo26s-seg`，imgsz 640，100 epochs，AutoDL RTX 5090，数据缩至长边 1600px | 全部 0.456；**caries 0.330**；restoration 0.581（mAP50-95：0.095 / 0.322） | 约 15 分钟。第 91 轮因 `workers=8 + cache=ram` 崩溃（Bus error），残留进程占住显存；清掉后 `resume` 补完最后 10 轮，最佳权重仍出自前 90 轮。权重在 `runs/segment/lesions/stageA_s640/weights/best.pt` |
-
 | stageA_s960 | `yolo26s-seg`，960 | 全部 0.466；caries 0.315；restoration 0.616（mAP50-95 全部 0.221） | 第 35 轮最佳，55 轮早停 |
 | stageA_m960 | `yolo26m-seg`，960 | 全部 0.485；caries 0.327；restoration 0.644（0.236） | 第 72 轮最佳，92 轮早停 |
 | **stageA_s1280** | `yolo26s-seg`，1280 | **全部 0.517；caries 0.354；restoration 0.680（0.250）** | 第 54 轮最佳，74 轮早停；**当前最佳** |
@@ -81,6 +80,42 @@
 | **teeth iop_s960**（2026-12-06） | `yolo26s` 检测，imgsz 960，`fliplr=0 flipud=0`，AutoDL 西北B区 RTX 5090 | **全部 0.946**（mAP50-95 0.906，P 0.919 / R 0.925）；中切牙约 0.99，第三磨牙最差（18: 0.92，28: 0.90，38: 0.77，48: 0.65，样本仅 15–34 颗） | 第 43 轮最佳，63 轮早停，约 25 分钟；推理 2 ms/张。权重 `runs/detect/teeth/iop_s960/weights/best.pt`。IOP-Compass 是成人恒牙，乳牙 51–85 尚无数据 |
 
 旧注：龋病病灶在 640 下太小 → 试 `imgsz=960/1280` 与 `yolo26m-seg`（AlphaDent 论文用 YOLOv8x）。云端训练一律 `workers≤4`、不用 `cache=ram`。
+
+---
+
+### 0.5 双轨架构与无新增训练的工程里程碑
+
+**2D 主线负责定量评估。** 沿用 Revised 2.0 的跨帧跟踪与牙面聚合框架，V1 按 §0 的扩展范围并行运行 YOLO 牙位检测和病灶实例分割。将病灶关联到牙齿轨迹，按 FDI 和牙面汇总，保留证据帧。有临床参考标准后按 §4 计算敏感度和特异度。缺少牙面或可评估性信息时标记待判定，不把缺失当阴性。
+
+**3D 只负责可选展示。** VGGT-Ω 等重建方法目前只能得到没有真实尺度的局部片段，无法可靠计算咬合关系或定量指标。3D 模块只读取 §0.7 的输出，将 2D 结果反投影到牙弓。重建缺失或失败不影响主线报告。
+
+| 里程碑 | 范围与验收 |
+| --- | --- |
+| M1 · 规划定稿 | 本次仅交付 v0.5 文档。约定未来的 `configs/botsort_oral.yaml` 基于 BoT-SORT，GMC 使用 `sparseOptFlow`，关闭 ReID，每个镜头重置跟踪状态。本次不创建配置或代码。 |
+| M2 · 视频推理与预标注 | 计划由 `src/video_preprocess.py` 完成 §0.6，由 `src/video_infer.py` 运行 V1 权重、关联轨迹并写出 §0.7 的结果。`src/export_prelabel.py` 纳入交付，导出 CVAT / YOLO-seg 预标注包，保留牙位框、病灶多边形和原帧索引，供人工修正与补标。 |
+| M3 · 无新视频自测 | 在 `tests/` 用合成视频验证过滤、切镜、镜像切换、轨迹重置和坐标还原。再用本地留出测试集图片合成伪视频，加载 V1 真实权重跑通推理、报告和预标注导出，核对证据帧及掩码对齐。仅验证流程，不据此调参或报告临床性能。 |
+
+### 0.6 视频预处理与逐镜头镜像校正
+
+以下顺序吸收口内 3D 报告在 6 段临床视频（共 460 秒）上的实测经验。
+
+1. **筛选有效画面。** 在 8 位 LAB 编码下计算 `warmth = (a*-128)+(b*-128)`，据此估计口腔组织像素占比，结合饱和度和高光眩光占比计算质量分。自动排除口外和过暗片段。保留亮度与 Laplacian 方差作为辅助记录，不再仅凭亮度或清晰度硬阈值淘汰帧。
+2. **划分镜头。** 比较 LAB 直方图与缩略图相关性，依据全局外观变化在上下颌交界处切分，为每段分配 `shot_id`。湿润牙面的强反光会使 ORB 局部特征匹配失效，因此不依赖 ORB 判断切点。
+3. **逐镜头判断方向。** 先切镜，再在每个有效镜头内均匀抽取样帧。`auto` 用牙位初检结果复用 `src/prepare_iop_compass.py` 的几何判据，按视角比较前后牙及左右象限质心的相对位置，逐帧投票。镜像票占多数时整段水平翻正，证据不足或平票时保留原向并标记复核。`force_flip` 强制水平翻转，`off` 保持原向。逐帧记录实际执行的 `flipped`，翻正后再正式推理，FDI 编号不变。这样上颌口镜与下颌直视混拍时可分别处理，避免整片统一翻转造成左右错位。
+4. **导出关键帧。** 每段视频合计选取 30–50 个不同原帧，分配到有效镜头后在各镜头内均匀采样。有效帧不足时全部导出并记录缺口。报告中的实测表明，均匀采样优于复杂自动选帧打分器。该数量仅用于预标注，不限制跨帧跟踪。
+
+### 0.7 2D→3D 共享输出契约
+
+每段视频写入 `runs/video/<video_id>/`。联合键 `(shot_id, frame_idx)` 贯穿帧记录、掩码索引和证据帧。`frame_idx` 从原视频第 0 帧起计，过滤、切镜或抽样均不重新编号。
+
+| 文件 | 内容 |
+| --- | --- |
+| `report.json` | 视频及牙面汇总、证据帧联合键、各模型权重 SHA-256、实际运行配置快照 |
+| `frames.jsonl` | 每帧一条记录，包含联合键、`flipped`、质量分、牙齿 `bbox` / `track_id` / FDI、病灶类别与置信度、关联牙齿及掩码索引。轨迹编号只在镜头内有效。 |
+| `masks.npz` | 压缩保存实例掩码，按联合键和帧内实例索引与帧记录逐一对应。无病灶帧保留空索引，不按文件行号推断帧号。 |
+| `overlay.mp4` | 可选的叠加预览，便于回看轨迹和病灶轮廓。 |
+
+导出时将框和掩码还原到原视频像素坐标，翻正过的帧先逆变换，保留 `flipped` 供审计。未来 3D 模块按联合键取原帧相机位姿，通过深度测试排除遮挡，再将多视角结果投票融合到牙弓表面，避免重复翻转。
 
 ---
 
@@ -124,14 +159,14 @@ YOLO 牙齿检测器：20 类 = 乳牙 FDI 编号（51–55, 61–65, 71–75, 8
 
 | 环节 | 做法 | 依据 / 理由 |
 | :-- | :-- | :-- |
-| ① 质量过滤 | 先用规则：Laplacian 方差（模糊）、平均亮度（过暗）；“口外帧”交给分类器 A 的不可评估类，不单独训练模型 | 计划书 [17]；规则不用标注数据，先上 |
+| ① 质量过滤 | 按 §0.6 筛选、切镜并逐镜头翻正，分类器 A 再判断单牙可评估性 | 计划书 [17]；规则不用标注数据，先上 |
 | 牙齿检测 | Ultralytics YOLO（`yolo11s` 或 `yolo26s`，COCO 预训练），`imgsz=640` | 计划书 [8][15]；Moufti 2025 用 YOLOv7x，Michelin 2026 用 YOLOv8s |
 | ② 跟踪 | Ultralytics 内置 BoT-SORT，`gmc_method: sparseOptFlow`，ReID 关闭 | 计划书 [18]（protocol 写 ByteTrack，以 Revised 2.0 为准；两者都是内置配置，消融成本很低） |
 | 投票 + 顺序校验 | 每条轨迹按置信度加总各 FDI 类得分取最大；同一牙弓内，轨迹按出现时间排序后，牙位应从右到左单调变化（右 x5→x1，左 x1→x5）；违反的轨迹改用与顺序一致的次高候选，仍冲突则标记 | 计划书原文：“confidence-weighted vote checked against the right-to-left order” |
 | ③ 分类器 | `torchvision` 的 EfficientNet-B0（ImageNet 权重），两个独立模型；损失加类别权重（`BCEWithLogitsLoss(pos_weight=...)`） | 计划书 [19][20]；torchvision 随 PyTorch 自带，不引入 timm |
 | ④ 聚合 | 每帧权重 `w = 质量分 × P(可评估)`；只取 `P(可评估) ≥ t_a` 的帧；牙面得分 = Σ w·P(发现) / Σ w；没有可评估帧 → 无法判定 | 计划书原文：“quality-weighted average across frames” |
 
-**不做**：时序 EMA 平滑（跟踪器已有卡尔曼滤波）、病灶分割（Revised 2.0 已删去 SAM/U-Net 分割）、VLM / Qwen2.5-VL + LoRA（pptx 方案，Revised 2.0 已改为 YOLO + 分类器；7B VLM 也训不进本机 8GB 显存）。
+**Revised 2.0 原方案不做**（V1 另按 §0.5 增加 YOLO 病灶实例分割）：时序 EMA 平滑（跟踪器已有卡尔曼滤波）、病灶分割（Revised 2.0 已删去 SAM/U-Net 分割）、VLM / Qwen2.5-VL + LoRA（pptx 方案，Revised 2.0 已改为 YOLO + 分类器；7B VLM 也训不进本机 8GB 显存）。
 
 ---
 
@@ -191,7 +226,7 @@ YOLO 牙齿检测器：20 类 = 乳牙 FDI 编号（51–55, 61–65, 71–75, 8
 
 ---
 
-## 7. 仓库结构（只建 E0 需要的部分）
+## 7. 规划中的仓库结构（含尚未实现的文件）
 
 ```text
 D:\项目\yolo\
@@ -203,6 +238,8 @@ D:\项目\yolo\
 ├── src/
 │   ├── prepare_data.py       # CVAT XML → YOLO 标签 + 分类器裁剪图 CSV + manifest（按 child_id）
 │   ├── train_cls.py          # 分类器 A / B（EfficientNet-B0）
+│   ├── video_preprocess.py  # 筛选、切镜与镜像校正（M2）
+│   ├── export_prelabel.py   # CVAT / YOLO-seg 预标注包（M2）
 │   ├── video_infer.py        # 质量过滤 → track → 投票 + 顺序校验 → 分类 → 聚合 → JSON
 │   └── evaluate.py           # 牙面级敏感度/特异度 + 儿童级 bootstrap、覆盖率、kappa
 ├── data/   runs/   .cache/   # 不进 git
