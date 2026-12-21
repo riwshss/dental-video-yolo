@@ -27,6 +27,8 @@
 | [病灶契约](configs/lesions.yaml) | 四类病灶的固定编号与来源映射 |
 | [源文件](src/) | AlphaDent 与 IOP-Compass 数据准备脚本 |
 | [视频盘点](src/inventory_videos.py) | 只读扫描、SHA-256 去重、脱敏清单与可选私有映射，需要 ffprobe |
+| [Colab 打包](src/pack_colab_batch.py) | 用 FFmpeg 在 CPU 上去重、去音轨、清除封装标签并校验归档 |
+| [Colab 一键模板](notebooks/colab_video_pipeline.ipynb) | 私有 Drive 输入，逐段推理、CVAT 导出、断点续跑与汇总 |
 | [预处理](src/video_preprocess.py) | 在 CPU 上逐帧计算质量并按全局外观切镜 |
 | [视频推理](src/video_infer.py) · [BoT-SORT 配置](configs/botsort_oral.yaml) | 逐镜头镜像自检、轨迹投票、病灶归属和证据汇总 |
 | [预标注导出](src/export_prelabel.py) | 按镜头抽取原图，生成两套 CVAT / Ultralytics YOLO 数据 |
@@ -54,6 +56,18 @@ python src/export_prelabel.py --video data/raw/videos/V01.mp4 --run-dir runs/vid
 - `report.json` 保存权重摘要、运行配置和证据帧。可选 `--surface-weights` 接受 torchvision EfficientNet-B0 三分类 state_dict，顺序为 occlusal、buccal、lingual。缺少牙面或可评估性时保留 `unknown`。病灶置信度只对有检出的观察按质量加权，空值不能解释为阴性。
 - 预标注从有效且已推理的帧中均匀选取 30–50 帧，缺口见 `export_report.json`。两个 ZIP 分别按 CVAT 的 Ultralytics YOLO Detection、Segmentation 格式导入。每个非退化外轮廓导出一个多边形，数量可能与实例数不同。人工修正后再按患者划分训练与验证集。
 
+## Colab 方案 A
+
+本地使用 Python 3.11+、ffmpeg 和 ffprobe。输入可为多个视频或目录，私有映射必须放在上传目录之外。
+
+```bash
+python src/pack_colab_batch.py --inputs data/raw/videos --output-tar data/colab_upload/dental_batch_pilot.tar --private-map data/private/pilot_id_map.csv --lesion-weights weights/lesions.pt
+```
+
+清单中的 SHA-256 和编号源自原文件，上传文件用 `SHA256SUMS.txt` 校验。打包保留画面，上传前须复核画面中的身份信息并确认云端处理授权。私有映射仅留本地。
+
+在私有 Drive 的 `MyDrive/dental_yolo_work/` 下，将 tar 与 `SHA256SUMS.txt` 放入 `inputs/`，将 `lesion_seg_stageA_s1280.pt` 放入 `weights/`。在 Colab 选择 GPU 后运行全部单元。结果与汇总表保存在 `runs/<RUN_NAME>/`，同名续跑会跳过已完成的视频。换模型、参数或代码时更换运行名。正常结束默认释放运行时，出错中断时请手动释放。
+
 ## 协作约定
 
 `riwshss` 与 `taohanbo0423-svg` 共同遵守以下约定。
@@ -66,6 +80,7 @@ python src/export_prelabel.py --video data/raw/videos/V01.mp4 --run-dir runs/vid
 
 | 日期 | 作者 | 改动摘要 | 当前状态 |
 | --- | --- | --- | --- |
+| 2026-12-21 | riwshss · Codex | 新增方案 A 的 CPU 打包工具、私有 Drive 一键 Notebook 和续跑测试 | 17 项 CPU 单测通过，首批 6 段已在本地打包校验，待画面复核与 Colab 实跑 |
 | 2026-12-21 | riwshss · Codex | 实现 M2 视频预处理、逐镜头推理与预标注导出，补充 M3 合成视频测试。只读盘点 50 个文件，去重后 36 段，14 个重复组 | 14 项纯 CPU 单测通过。已停止本机 GPU 任务，真实视频整批推理待 Colab 渠道就绪后执行，未开展新训练 |
 | 2026-12-21 | riwshss | 定稿 `docs/training-plan.md` v0.5，明确双轨解耦、视频预处理与分段、逐镜头镜像、2D→3D 接口及含预标注导出的 M1–M3 规划。补交 `docs/data-collection-plan.md`，更新 README 并建立协作日志 | 仅定稿文档，暂未开始 M2 编码与新训练 |
 | 2026-12-21 | taohanbo0423-svg · `5ba8326` | 清理 README 默认模板行 | 已合入 master |
