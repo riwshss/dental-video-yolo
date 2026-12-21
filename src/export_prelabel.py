@@ -124,13 +124,14 @@ def export(video, run_dir, out, target=40):
             for root, lines in [(teeth, boxes), (lesions, polygons)]:
                 (root / "labels/train" / (stem + ".txt")).write_text("".join(lines), encoding="utf-8")
             manifest.append(dict(shot_id=row["shot_id"], frame_idx=idx, flipped=row["flipped"],
+                                 orientation=row.get("orientation", "hflip" if row["flipped"] else "none"),
                                  quality_score=row["quality_score"], teeth_count=len(boxes),
                                  lesion_count=len(row["lesions"])))
     if len(images) != len(selected):
         raise ValueError("Failed to decode selected frames")
     package(teeth, names("teeth"), images)
     package(lesions, names("lesions"), images)
-    write_csv(out / "manifest.csv", ["shot_id", "frame_idx", "flipped", "quality_score",
+    write_csv(out / "manifest.csv", ["shot_id", "frame_idx", "flipped", "orientation", "quality_score",
                                     "teeth_count", "lesion_count"], manifest)
     result = dict(target_frames=target, exported_frames=len(images), shortfall=target - len(images),
                   valid_frames=sum(r["valid"] for r in rows), inferred_frames=sum(r["inferred"] for r in rows),

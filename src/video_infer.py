@@ -15,16 +15,18 @@ import yaml
 if __package__:
     from . import video_preprocess as prep
     from .inventory_videos import sha256
+    from .surface import CROP_SIZE, SURFACES, context_box, evaluation_transform
     from .prepare_iop_compass import centroid, is_mirrored
 else:
     import video_preprocess as prep
     from inventory_videos import sha256
+    from surface import CROP_SIZE, SURFACES, context_box, evaluation_transform
     from prepare_iop_compass import centroid, is_mirrored
 
 CONFIGS = Path(__file__).resolve().parents[1] / "configs"
-SURFACES = ["occlusal", "buccal", "lingual"]
+FLIP_CODES = {"none": None, "hflip": 1, "vflip": 0, "rot180": -1}
 PARAMS = dict(teeth_size=960, lesion_size=1280, lesion_conf=0.25, mirror_conf=0.25,
-              mirror_samples=9, min_votes=2, min_overlap=0.25, surface_size=224)
+              mirror_samples=9, min_votes=2, min_overlap=0.25, surface_size=CROP_SIZE, original_bonus=0.03)
 
 
 def names(task):
@@ -76,12 +78,44 @@ def frame_vote(teeth):
     return bool(is_mirrored(view, points))
 
 
-def decision(votes, mode):
-    mirrored, direct = votes.count(True), votes.count(False)
-    review = mode == "auto" and (mirrored + direct < PARAMS["min_votes"] or mirrored == direct)
-    flip = mode == "force_flip" or (mode == "auto" and not review and mirrored > direct)
-    return dict(flipped=flip, mirror_review_needed=review, mirror_votes=mirrored,
-                direct_votes=direct, abstentions=votes.count(None))
+def orient(frame, orientation):
+    code = FLIP_CODES[orientation]
+    return frame if code is None else cv2.flip(frame, code)
+
+
+def orientation_sample(idx, frame, detect):
+    candidates = {}
+    for name in FLIP_CODES:
+        teeth = detect(orient(frame, name))
+        candidates[name] = dict(mirrored=frame_vote(teeth), confidence=sum(float(t["conf"]) for t in teeth))
+    return dict(frame_idx=idx, mirrored=candidates["none"]["mirrored"], candidates=candidates)
+
+
+def decision(samples, mode):
+    # Legacy vote fields describe the source pixels, even when another orientation wins.
+    votes = [sample["mirrored"] for sample in samples]
+    orientation = "hflip" if mode == "force_flip" else "none"
+    review = False
+    scores = {}
+    if mode == "auto":
+        for name in FLIP_CODES:
+            observations = [s["candidates"][name] for s in samples]
+            direct = [o for o in observations if o["mirrored"] is False]
+            mirrored = sum(o["mirrored"] is True for o in observations)
+            if len(direct) < PARAMS["min_votes"] or len(direct) <= mirrored:
+                continue
+            score = sum(o["confidence"] for o in direct)
+            if score > 0:
+                scores[name] = score * (1 + PARAMS["original_bonus"] if name == "none" else 1)
+        best = max(scores.values(), default=0)
+        winners = [name for name, score in scores.items() if score == best]
+        if len(winners) == 1:
+            orientation = winners[0]
+        else:
+            review = True
+    return dict(orientation=orientation, flipped=orientation != "none", mirror_review_needed=review,
+                mirror_votes=votes.count(True), direct_votes=votes.count(False), abstentions=votes.count(None),
+                orientation_scores=scores)
 
 
 def plan_shots(video, rows, fps, sample_fps, mode, detect):
@@ -104,21 +138,26 @@ def plan_shots(video, rows, fps, sample_fps, mode, detect):
                           valid_frames=len(valid), inferred_frames=sum(r["inferred"] for r in group)))
     if samples:
         for idx, frame in prep.frames(video, samples):
-            votes[samples[idx]].append(dict(frame_idx=idx, mirrored=frame_vote(detect(frame))))
+            votes[samples[idx]].append(orientation_sample(idx, frame, detect))
         if sum(map(len, votes.values())) != len(samples):
             raise ValueError("Incomplete mirror sampling pass")
     for shot in shots:
         sid = shot["shot_id"]
-        shot.update(samples=votes[sid], **decision([v["mirrored"] for v in votes[sid]], mode))
+        shot.update(samples=votes[sid], **decision(votes[sid], mode))
         for r in groups[sid]:
-            r["flipped"] = r["inferred"] and shot["flipped"]
+            r["orientation"] = shot["orientation"] if r["inferred"] else "none"
+            r["flipped"] = r["orientation"] != "none"
     return shots
 
 
-def original_box(box, width, height, flipped):
+def original_box(box, width, height, orientation):
     x, y, u, v = map(float, box)
-    if flipped:
+    if isinstance(orientation, bool):
+        orientation = "hflip" if orientation else "none"
+    if orientation in ("hflip", "rot180"):
         x, u = width - u, width - x
+    if orientation in ("vflip", "rot180"):
+        y, v = height - v, height - y
     return np.clip([x, y, u, v], 0, [width, height, width, height]).tolist()
 
 
@@ -137,15 +176,14 @@ def associate(mask, teeth, threshold=PARAMS["min_overlap"]):
 def store_frame(row, shape, teeth, lesions, archive):
     height, width = shape[:2]
     for tooth in teeth:
-        box = original_box(tooth["bbox"], width, height, row["flipped"])
+        box = original_box(tooth["bbox"], width, height, row["orientation"])
         if box[2] > box[0] and box[3] > box[1]:
             row["teeth"].append({**tooth, "bbox": box})
     for i, (label, mask) in enumerate(lesions):
         mask = np.asarray(mask, dtype=np.uint8)
         if mask.shape != (height, width):
             raise ValueError("Expected retina_masks at source resolution")
-        if row["flipped"]:
-            mask = cv2.flip(mask, 1)
+        mask = orient(mask, row["orientation"])
         key = f"s{row['shot_id']}_f{row['frame_idx']}_i{i}"
         with archive.open(key + ".npy", "w") as f:
             np.save(f, mask, allow_pickle=False)
@@ -226,8 +264,8 @@ class Models:
                 raise ValueError(f"{task} class contract mismatch")
         self.surface = None
         if args.surface_weights:
-            from torchvision.models import efficientnet_b0, EfficientNet_B0_Weights
-            self.transform = EfficientNet_B0_Weights.DEFAULT.transforms(crop_size=PARAMS["surface_size"])
+            from torchvision.models import efficientnet_b0
+            self.transform = evaluation_transform()
             self.surface = efficientnet_b0(weights=None, num_classes=len(SURFACES))
             self.surface.load_state_dict(torch.load(args.surface_weights, map_location="cpu", weights_only=True))
             self.surface.to(self.device).eval()
@@ -238,7 +276,8 @@ class Models:
                                   device=self.device, verbose=False)[0]
         boxes = pred.boxes.cpu().numpy()
         if initial:
-            return [dict(bbox=b, fdi=pred.names[int(c)]) for b, c in zip(boxes.xyxy, boxes.cls)]
+            return [dict(bbox=b, fdi=pred.names[int(c)], conf=float(score))
+                    for b, c, score in zip(boxes.xyxy, boxes.cls, boxes.conf, strict=True)]
         teeth = []
         for *box, tid, score, cls, _ in self.tracker.update(boxes, frame):
             teeth.append(dict(bbox=box, track_id=int(tid), conf=float(score),
@@ -253,7 +292,7 @@ class Models:
 
         crops, targets = [], []
         for tooth in teeth:
-            x, y, u, v = map(int, original_box(tooth["bbox"], frame.shape[1], frame.shape[0], False))
+            x, y, u, v = context_box(tooth["bbox"], frame.shape[1], frame.shape[0])
             if x < u and y < v:
                 crops.append(self.transform(Image.fromarray(frame[y:v, x:u, ::-1])))
                 targets.append(tooth)
@@ -283,8 +322,7 @@ def infer(video, rows, models, path):
             if current != row["shot_id"]:
                 models.tracker.reset()
                 current = row["shot_id"]
-            if row["flipped"]:
-                frame = cv2.flip(frame, 1)
+            frame = orient(frame, row["orientation"])
             pending = pool.submit(models.segment, frame)
             teeth = models.detect(frame)
             store_frame(row, frame.shape, teeth, pending.result(), archive)
@@ -312,7 +350,7 @@ def overlay(video, out, meta, rows):
                     contours, _ = cv2.findContours(masks[lesion["mask_key"]], cv2.RETR_EXTERNAL,
                                                    cv2.CHAIN_APPROX_SIMPLE)
                     cv2.drawContours(frame, contours, -1, (0, 100, 255), 2)
-                label = (f"shot {r['shot_id']} frame {idx} flip {int(r['flipped'])} "
+                label = (f"shot {r['shot_id']} frame {idx} {r['orientation']} "
                          f"q {r['quality_score']:.2f}" + ("" if r["inferred"] else " skipped"))
                 cv2.putText(frame, label, (8, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 0), 2)
                 writer.write(frame)

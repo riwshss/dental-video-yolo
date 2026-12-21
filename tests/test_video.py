@@ -56,7 +56,7 @@ class SyntheticModels:
 
     def detect(self, frame, initial=False):
         if initial:
-            if frame[30, 30, 1] < 130:
+            if frame[30, 30, 1] < 130 and frame[10, 15, 2] < 210:
                 return [tooth("21", 50), tooth("26", 10)]
             return [tooth("21", 10), tooth("26", 50)]
         return [tooth("21" if frame[30, 30, 1] < 130 else "26", 10)]
@@ -95,13 +95,69 @@ class TestGeometry(unittest.TestCase):
         self.assertFalse(pipeline.frame_vote(lower))
 
     def test_abstain_tie_and_modes(self):
-        for votes in [[], [None, True], [False, True, None]]:
+        def sample(**scores):
+            candidates = {k: dict(mirrored=None, confidence=0) for k in pipeline.FLIP_CODES}
+            for key, score in scores.items():
+                candidates[key] = dict(mirrored=score < 0, confidence=abs(score))
+            return dict(mirrored=candidates["none"]["mirrored"], candidates=candidates)
+
+        for votes in [[], [sample(hflip=2)], [sample(none=2), sample(none=-3)],
+                      [sample(hflip=3, vflip=3)] * 2, [sample(none=-2)] * 2]:
             result = pipeline.decision(votes, "auto")
             self.assertTrue(result["mirror_review_needed"])
             self.assertFalse(result["flipped"])
-        self.assertTrue(pipeline.decision([True, False, True], "auto")["flipped"])
-        self.assertFalse(pipeline.decision([True, True], "off")["flipped"])
-        self.assertTrue(pipeline.decision([], "force_flip")["flipped"])
+        close = [sample(none=2, hflip=2.04)] * 2
+        self.assertEqual(pipeline.decision(close, "auto")["orientation"], "none")
+        self.assertEqual(pipeline.decision([], "off")["orientation"], "none")
+        self.assertEqual(pipeline.decision([], "force_flip")["orientation"], "hflip")
+
+    def test_orientation_selection_and_inverse(self):
+        image = np.zeros((47, 81, 3), np.uint8)
+        image[0, 0, 0], image[0, -1, 0], image[-1, 0, 0], image[-1, -1, 0] = range(4)
+        expected = np.zeros(image.shape[:2], np.uint8)
+        expected[3:12, 9:25] = 1
+        expected[3, 9] = 0
+        for index, (name, box, axes) in enumerate([
+                ("none", [9, 3, 25, 12], ()), ("hflip", [56, 3, 72, 12], (1,)),
+                ("vflip", [9, 35, 25, 44], (0,)), ("rot180", [56, 35, 72, 44], (0, 1))]):
+            with self.subTest(name=name):
+                def detect(frame):
+                    corner = frame[0, 0, 0]
+                    if corner == (index + 1) % 4:
+                        return [tooth("21", 50), tooth("26", 10)] * 3  # illegal despite high confidence
+                    score = 0.9 if corner == index else 0.5
+                    return [dict(t, conf=score) for t in (tooth("21", 10), tooth("26", 50))]
+
+                rows = [dict(shot_id=0, frame_idx=i, valid=True) for i in range(2)]
+                with patch.object(prep, "frames", return_value=list(enumerate([image, image]))):
+                    shot, = pipeline.plan_shots(None, rows, 20, None, "auto", detect)
+                self.assertEqual(shot["orientation"], name)
+                self.assertFalse(shot["mirror_review_needed"])
+                row = rows[0]
+                self.assertEqual(row["flipped"], name != "none")
+                data = io.BytesIO()
+                with zipfile.ZipFile(data, "w") as archive:
+                    pipeline.store_frame(row, image.shape, [dict(tooth("21", 0), bbox=box)],
+                                         [({"class_id": 0}, np.flip(expected, axes))], archive)
+                self.assertEqual(row["teeth"][0]["bbox"], [9, 3, 25, 12])
+                self.assertEqual(row["lesions"][0]["tooth_track_id"], 1)
+                data.seek(0)
+                with np.load(data) as masks:
+                    np.testing.assert_array_equal(masks[row["mask_keys"][0]], expected)
+                    boxes, polygons = prelabel.labels(row, masks, 81, 47, {"21": 1})
+                    self.assertAlmostEqual(float(boxes[0].split()[1]), 17 / 81)
+                    self.assertAlmostEqual(min(map(float, polygons[0].split()[1::2])), 9 / 81)
+
+    def test_blur_and_fluorescence(self):
+        low = np.full((256, 256, 3), (110, 100, 135), np.uint8)
+        low[:, ::2] += 20
+        blurred = cv2.GaussianBlur(low, (15, 15), 4)
+        self.assertTrue(prep.analyze(low)[0]["valid"])
+        self.assertFalse(prep.analyze(blurred)[0]["valid"])
+        self.assertFalse(prep.analyze(solid((5, 8, 14)))[0]["valid"])
+        self.assertTrue(prep.analyze(solid((14, 37, 55)))[0]["valid"])
+        self.assertTrue(prep.analyze(solid((18, 76, 72)))[0]["valid"])
+        self.assertTrue(prep.analyze(solid(WARM))[0]["valid"])
 
     def test_mask_ownership_and_clipping(self):
         teeth = [tooth("11", 10), dict(tooth("21", 30), track_id=2)]
@@ -186,6 +242,12 @@ class TestVideo(unittest.TestCase):
         for item in self.report["surfaces"]:
             ref = item["evidence"]
             self.assertEqual(self.rows[ref["frame_idx"]]["shot_id"], ref["shot_id"])
+
+    def test_short_flash_does_not_create_shot(self):
+        write_video(self.video, [BLACK, WARM, BLACK, OTHER, OTHER, BLACK, WARM])
+        _, rows = prep.preprocess(self.video)
+        self.assertEqual([r["frame_idx"] for r in rows if r["valid"]], [3, 4])
+        self.assertEqual({r["shot_id"] for r in rows}, {0})
 
     def test_all_invalid(self):
         models = self.simulate([BLUE, BLACK])

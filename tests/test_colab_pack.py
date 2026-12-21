@@ -70,6 +70,39 @@ class ColabTests(unittest.TestCase):
                       "batch_summary.csv", "runtime.unassign()"):
             self.assertIn(token, "\n".join(cells()))
 
+    def test_optional_surface_weights(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            remote = root / "drive"
+            inputs, weights = remote / "inputs", remote / "weights"
+            inputs.mkdir(parents=True)
+            weights.mkdir()
+            env = dict(remote=remote, Path=Path, url="mock", subprocess=Mock())
+            exec(cells()[0], env)
+            batch = inputs / env["BATCH_TAR"]
+            manifest = root / "batch_manifest.csv"
+            manifest.write_text("video_id\n")
+            with tarfile.open(batch, "w") as tar:
+                tar.add(manifest, arcname=manifest.name)
+            lesion = weights / WEIGHTS
+            lesion.write_bytes(b"lesion")
+            (inputs / "SHA256SUMS.txt").write_text(
+                "".join(f"{sha256(p)}  {p.name}\n" for p in (batch, lesion)))
+            source = weights / env["SURFACE_WEIGHTS"]
+            cell = cells()[3].replace("/content/work", (root / "work").as_posix())
+            exec(cell, env)
+            self.assertEqual(env["surface_args"], [])
+            source.write_bytes(b"surface")
+            exec(cell, env)
+            flag, local = env["surface_args"]
+            self.assertEqual(flag, "--surface-weights")
+            self.assertEqual(local.read_bytes(), b"surface")
+            self.assertNotEqual(local, source)
+            self.assertIn("+ surface_args", cells()[4])
+            env["SURFACE_WEIGHTS"] = None
+            exec(cell, env)
+            self.assertEqual(env["surface_args"], [])
+
     def test_resume_with_mock_inference(self):
         def simulate(cmd, **kwargs):
             out = Path(cmd[cmd.index("--out-dir") + 1])
