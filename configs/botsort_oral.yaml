@@ -1,0 +1,13 @@
+# Ultralytics BoT-SORT. Start a fresh tracker at each shot boundary.
+tracker_type: botsort
+track_high_thresh: 0.25  # first association
+track_low_thresh: 0.10   # recover an existing track
+new_track_thresh: 0.25
+track_buffer: 30         # lost tracks, in processed frames
+match_thresh: 0.8
+fuse_score: true
+gmc_method: sparseOptFlow  # compensate handheld camera motion
+with_reid: false           # no appearance model
+proximity_thresh: 0.5
+appearance_thresh: 0.8
+model: auto
