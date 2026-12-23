@@ -1,0 +1,13 @@
+# 整图级 9 类口腔异常辅助分类契约（路线 C，独立可选模块）
+# 仅用于整图级口腔异常辅助初筛，不替代主线 FDI 牙位检测与病灶实例分割。
+# 顺序固定为字母序，训练出权重后不要修改。
+names:
+  0: braces
+  1: calculus
+  2: cancer
+  3: caries
+  4: defect_of_dentition
+  5: gingivitis
+  6: healthy
+  7: tooth_discoloration
+  8: ulcer

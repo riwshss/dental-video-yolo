@@ -28,6 +28,7 @@
 | [源文件](src/) | AlphaDent 与 IOP-Compass 数据准备脚本 |
 | [牙面裁剪](src/prepare_surface_iop.py) · [共享契约](src/surface.py) | 复用 IOP 患者切分、视角映射、裁剪边距和验证变换 |
 | [牙面训练](src/train_surface_cls.py) · [Colab 训练](notebooks/colab_train_surface_cls.ipynb) | EfficientNet-B0 三分类、患者级评估、权重回传 |
+| [整图异常分类](src/oral_cls.py) · [清洗打包](src/prepare_oral_cls.py) · [训练](src/train_oral_cls.py) · [Colab 训练](notebooks/colab_train_oral_cls.ipynb) | 可选路线 C：9 类整图辅助初筛，三重防泄漏切分与权重回传 |
 | [视频盘点](src/inventory_videos.py) | 只读扫描、SHA-256 去重、脱敏清单与可选私有映射，需要 ffprobe |
 | [Colab 打包](src/pack_colab_batch.py) | 用 FFmpeg 在 CPU 上去重、去音轨、清除封装标签并校验归档 |
 | [Colab 一键模板](notebooks/colab_video_pipeline.ipynb) | 私有 Drive 输入，逐段推理、CVAT 导出、断点续跑与汇总 |
@@ -56,6 +57,19 @@ python src/train_surface_cls.py --data-dir data/processed/surface_iop --out-dir 
 `Upper/Down` 对应 `occlusal`，`Center/Left/Right` 对应 `buccal`。这些是整图视角提供的近似标签。`lingual` 固定为 2，当前无样本、损失权重为零，待阶段 B 补标后才能评价舌腭面。按验证集有样本类别的 Macro-F1 早停并选最佳轮次，最后在测试集评估一次。混淆矩阵行是真值，列是预测。患者平均准确率按人等权。
 
 在有数据使用授权的私有 Drive 中，把 tar 放入下文的 `inputs/`，将配套校验清单以 `SHA256SUMS_surface.txt` 上传，保留视频批次原清单。使用 `authuser=2` 对应账号，选择 L4 高 RAM，运行牙面训练 Notebook 全部单元。默认训练 20 轮，耐心值 5。结果写入 `runs/surface_cls_v1/`，纯 state_dict 另存为 `weights/surface_cls_v1.pt`。视频 Notebook 自动使用该权重，文件缺失或 `SURFACE_WEIGHTS = None` 时跳过。更换权重后须改视频运行名，避免复用旧结果。
+
+## 整图 9 类口腔异常辅助分类器（可选模块）
+
+路线 C 为独立解耦的可选模块，基于 OralGPT-RGB-Classification-Dataset 训练整图级 9 类口腔异常辅助初筛模型（类别契约见 [configs/oral_cls.yaml](configs/oral_cls.yaml)，顺序固定为字母序：`braces`、`calculus`、`cancer`、`caries`、`defect_of_dentition`、`gingivitis`、`healthy`、`tooth_discoloration`、`ulcer`）。**仅用于整图级口腔异常辅助初筛，不替代主线 FDI 牙位检测与病灶实例分割**，也不改动 `surface_cls` 与 `video_*.py` 契约。
+
+在纯 CPU 环境执行清洗去重与打包，自动过滤 macOS 垃圾文件（`._*`、`.DS_Store`）、`.docx` 与损坏图；按文件 `sha256`、`pixel_sha256` 和 64-bit `dhash64`（Hamming 距离 ≤ 4）分组并剔除跨类冲突样本，再按 `group_id` 分层切分（70/15/15），长边缩至 320、JPEG 质量 90 后流式打包为 tar：
+
+```bash
+python src/prepare_oral_cls.py --output-tar data/colab_upload_oral_cls/oral_cls_dataset.tar
+python src/train_oral_cls.py --data-dir data/processed/oral_cls --out-dir runs/oral_cls_smoke --device cpu --no-pretrained --epochs 1 --max-per-split 18 --workers 0
+```
+
+在私有 Drive 的 `inputs/` 中上传 `oral_cls_dataset.tar` 与 `SHA256SUMS_oral_cls.txt`，使用 [notebooks/colab_train_oral_cls.ipynb](notebooks/colab_train_oral_cls.ipynb)（`authuser=2`，L4 高 RAM，默认 25 轮、`batch_size=64`）完成训练，结果原子回传至 `runs/oral_cls_v1/` 与 `weights/oral_cls_v1.pt`。
 
 ## 视频流水线
 
@@ -109,6 +123,7 @@ python src/pack_colab_batch.py --inputs data/raw/videos --output-tar data/colab_
 
 | 日期 | 作者 | 改动摘要 | 当前状态 |
 | --- | --- | --- | --- |
+| 2026-12-24 | riwshss · Gemini | 新增路线 C「整图 9 类口腔异常辅助分类器」：`configs/oral_cls.yaml`、`src/oral_cls.py`、`src/prepare_oral_cls.py`、`src/train_oral_cls.py`、`notebooks/colab_train_oral_cls.ipynb` 与 `tests/test_oral_cls.py` | 已在纯 CPU 完成真实数据清洗打包与全量单测，待上传 Colab 正式训练 |
 | 2026-12-21 | riwshss · Codex | 新增牙面裁剪、训练与 Colab 回传，接入可选牙面权重，升级四朝向自检、坐标还原和质量过滤 | 87,956 张裁剪已核验，9 段视频完成 CPU 标定，24 项 CPU 测试通过。待 Colab 正式训练与实片方向复验 |
 | 2026-12-21 | riwshss · Codex | 新增方案 A 的 CPU 打包工具、私有 Drive 一键 Notebook 和续跑测试 | 17 项 CPU 单测通过，首批 6 段已在本地打包校验，待画面复核与 Colab 实跑 |
 | 2026-12-21 | riwshss · Codex | 实现 M2 视频预处理、逐镜头推理与预标注导出，补充 M3 合成视频测试。只读盘点 50 个文件，去重后 36 段，14 个重复组 | 14 项纯 CPU 单测通过。已停止本机 GPU 任务，真实视频整批推理待 Colab 渠道就绪后执行，未开展新训练 |
